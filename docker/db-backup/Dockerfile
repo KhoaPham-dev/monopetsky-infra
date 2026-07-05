@@ -1,4 +1,6 @@
-FROM postgres:16-alpine
+# postgres:16-alpine — digest resolved 2026-07-06 via `docker buildx imagetools inspect postgres:16-alpine`
+# Bump BOTH tag and digest together when upgrading.
+FROM postgres:16-alpine@sha256:e013e867e712fec275706a6c51c966f0bb0c93cfa8f51000f85a15f9865a28cb
 
 # Install bash (for pipefail in run-backup.sh) and curl (for webhook alerts).
 RUN apk add --no-cache bash curl

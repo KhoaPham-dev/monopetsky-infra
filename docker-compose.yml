@@ -40,9 +40,12 @@ services:
       VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
       VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
       VAPID_SUBJECT: ${VAPID_SUBJECT:-}
+      # Backup volume visibility — read-only mount for GET /admin/backups endpoint (MP-336).
+      BACKUPS_DIR: ${BACKUPS_DIR:-/backups}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
     volumes:
       - backend_uploads:/app/uploads
-      - backend_backups:/app/backups
+      - db_backups:/backups:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -118,41 +121,38 @@ services:
     entrypoint: /bin/sh -c "trap exit TERM; while :; do certbot renew --webroot -w /var/www/certbot --quiet; sleep 12h & wait $${!}; done"
 
   db-backup:
-    image: postgres:16-alpine
+    build:
+      context: .
+      dockerfile: docker/db-backup/Dockerfile
     restart: unless-stopped
     environment:
       PGUSER: ${POSTGRES_USER}
       PGPASSWORD: ${POSTGRES_PASSWORD}
       PGDATABASE: ${POSTGRES_DB}
       PGHOST: postgres
-      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS}
+      PGPORT: ${PGPORT:-5432}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
+      BACKUP_SCHEDULE: "${BACKUP_SCHEDULE:-0 2 * * *}"
+      BACKUP_ALERT_WEBHOOK_URL: ${BACKUP_ALERT_WEBHOOK_URL:-}
     volumes:
       - db_backups:/backups
     depends_on:
       postgres:
         condition: service_healthy
-    entrypoint: ["/bin/sh", "-c"]
-    command:
-      - |
-        echo "[db-backup] retention=$$BACKUP_RETENTION_DAYS days, daily at 02:00 UTC"
-        while :; do
-          NOW=$$(date -u +%H%M)
-          if [ "$$NOW" = "0200" ]; then
-            FILE=/backups/backup-$$(date -u +%Y%m%d-%H%M%S).sql.gz
-            echo "[db-backup] $$(date -u) writing $$FILE"
-            pg_dump --no-owner --no-privileges | gzip > "$$FILE" || echo "[db-backup] FAILED"
-            find /backups -name "backup-*.sql.gz" -mtime +$$BACKUP_RETENTION_DAYS -delete
-            sleep 60
-          fi
-          sleep 30
-        done
+    # Unhealthy when .last-success is absent or older than 26 h (1560 min).
+    # Falls back to newest backup-*.sql.gz mtime if the marker is missing.
+    healthcheck:
+      test: ["CMD-SHELL", "find /backups -name '.last-success' -mmin -1560 | grep -q . || find /backups -name 'backup-*.sql.gz' -mmin -1560 | grep -q ."]
+      interval: 1h
+      timeout: 10s
+      retries: 2
+      start_period: 2h
     networks:
       - backend_net
 
 volumes:
   postgres_data:
   backend_uploads:
-  backend_backups:
   db_backups:
   letsencrypt:
   letsencrypt_www:

@@ -9,7 +9,7 @@
 # Usage:
 #   scripts/restore-db.sh <staging|prod> <backup-filename>
 # Where <backup-filename> is the basename inside /backups, e.g.
-#   backup-20260601-020000.sql.gz
+#   backup-20260705T020001Z.sql.gz
 # -------------------------------------------------------------------
 
 set -euo pipefail

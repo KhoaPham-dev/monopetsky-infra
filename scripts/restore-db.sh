@@ -9,7 +9,7 @@
 # Usage:
 #   scripts/restore-db.sh <staging|prod> <backup-filename>
 # Where <backup-filename> is the basename inside /backups, e.g.
-#   backup-20260601-020000.sql.gz
+#   backup-20260705T020001Z.sql.gz
 # -------------------------------------------------------------------
 
 set -euo pipefail
@@ -21,6 +21,11 @@ case "${ENV}" in
     *) echo "Usage: $0 <staging|prod> <backup-filename>" >&2; exit 1 ;;
 esac
 [ -n "${FILE}" ] || { echo "ERROR: backup filename required" >&2; exit 1; }
+# Validate filename against strict allowlist — blocks path traversal and shell metacharacters.
+if ! printf '%s' "${FILE}" | grep -qE '^(backup|manual)-[A-Za-z0-9._-]+\.sql\.gz$'; then
+    echo "ERROR: invalid backup filename '${FILE}': must match ^(backup|manual)-[A-Za-z0-9._-]+\\.sql\\.gz\$" >&2
+    exit 1
+fi
 
 INFRA_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 ENV_FILE="${INFRA_DIR}/.env.${ENV}"
@@ -45,7 +50,9 @@ CREATE DATABASE "${POSTGRES_DB}" OWNER "${POSTGRES_USER}";
 SQL
 
 echo "[restore] piping backup into psql..."
-"${COMPOSE[@]}" exec -T db-backup sh -c "gunzip -c /backups/${FILE}" \
+# FILE is passed as a positional argument ($1) inside single-quotes so no shell
+# metacharacter in the filename can be interpreted by the container shell.
+"${COMPOSE[@]}" exec -T db-backup sh -c 'gunzip -c "/backups/$1"' -- "${FILE}" \
     | "${COMPOSE[@]}" exec -T postgres psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -v ON_ERROR_STOP=1
 
 echo "[restore] done."

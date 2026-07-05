@@ -18,12 +18,12 @@ The deploy scripts assume the four repos are checked out side-by-side under the 
 | Service     | Image / build context        | Public via nginx?      | Notes |
 |-------------|------------------------------|------------------------|-------|
 | `postgres`  | `postgres:16-alpine`         | No (internal only)     | Volume-backed; init SQL in `postgres/init/` |
-| `backend`   | `../monopetsky-backend/`     | Yes — `api.<host>`     | Reads `DATABASE_URL`, `JWT_SECRET`, `VAPID_*`; mounts `backend_uploads` + `backend_backups` volumes |
+| `backend`   | `../monopetsky-backend/`     | Yes — `api.<host>`     | Reads `DATABASE_URL`, `JWT_SECRET`, `VAPID_*`; mounts `backend_uploads` + `db_backups` (read-only) volumes |
 | `frontend`  | `../monopetsky-frontend/`    | Yes — `<host>`         | Next.js standalone build; `NEXT_PUBLIC_API_URL` baked in at build time |
 | `cms`       | `../monopetsky-cms/`         | Yes — `cms.<host>`     | Same pattern as frontend; verifies JWT via shared `JWT_SECRET` |
 | `nginx`     | `nginx:1.27-alpine`          | This IS the public ingress on :80 / :443 | Config rendered from `nginx/conf.d/monopetsky.conf.template` |
 | `certbot`   | `certbot/certbot:v3.0.1`     | -                      | Renews Let's Encrypt certs every 12h |
-| `db-backup` | `postgres:16-alpine`         | No                     | Nightly `pg_dump` at 02:00 UTC, retention from `BACKUP_RETENTION_DAYS` |
+| `db-backup` | `docker/db-backup/Dockerfile` | No                    | supercronic + `pg_dump` on `BACKUP_SCHEDULE` (default 02:00 UTC), writes `.last-success` marker, Docker healthcheck, retention from `BACKUP_RETENTION_DAYS` |
 
 ## First-time setup on a fresh VPS
 
@@ -275,11 +275,47 @@ Migrations apply automatically on backend boot (`RUN_MIGRATIONS_ON_BOOT=true`). 
 
 ## DB backups
 
-A `pg_dump` runs every night at 02:00 UTC into the `db_backups` volume. Retention is `BACKUP_RETENTION_DAYS` (30 in prod, 7 in staging). On-demand:
+Scheduled backups are run by the `db-backup` service using **supercronic** + `pg_dump`. Dumps are compressed and written to the `db_backups` Docker volume.
+
+### Mechanism
+
+- **Scheduler**: supercronic reads `BACKUP_SCHEDULE` (cron expression; default `0 2 * * *` = 02:00 UTC daily) from the environment at container start and writes a crontab. No image rebuild is required to change the schedule.
+- **Backup files**: `backup-<YYYYMMDDTHHmmssZ>.sql.gz` in `/backups/`.
+- **Success marker**: after each successful `pg_dump`, `/backups/.last-success` is overwritten with the current UTC timestamp in ISO-8601 format (`YYYY-MM-DDTHH:MM:SSZ`). The backend reads this file for `GET /admin/backups`.
+- **Failure alerting**: on `pg_dump` failure a structured JSON log line is emitted to stderr; if `BACKUP_ALERT_WEBHOOK_URL` is set, a POST is made to that URL with `{ service, status, timestamp, exitCode }`.
+- **Retention**: `backup-*.sql.gz` and `manual-*.sql.gz` files older than `BACKUP_RETENTION_DAYS` days are pruned after each successful run. `.last-success` is never pruned.
+- **Docker healthcheck**: the `db-backup` container reports `unhealthy` when `.last-success` (or the newest `backup-*.sql.gz` as fallback) is older than 26 hours.
+
+### Environment variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `BACKUP_SCHEDULE` | `0 2 * * *` | Cron expression for scheduled backup |
+| `BACKUP_RETENTION_DAYS` | `14` (`7` staging, `30` prod) | Days to retain backup files |
+| `BACKUP_ALERT_WEBHOOK_URL` | _(unset)_ | Optional webhook endpoint for failure alerts |
+| `BACKUPS_DIR` | `/backups` | Mount path of `db_backups` in the backend container (read-only) |
+
+### On-demand and restore
 
 ```
-./scripts/backup-db.sh prod                                  # writes manual-YYYYMMDD-HHMMSS.sql.gz
-./scripts/restore-db.sh prod backup-20260601-020000.sql.gz   # DESTRUCTIVE — requires typing DB name to confirm
+./scripts/backup-db.sh prod                                          # writes manual-YYYYMMDDTHHmmssZ.sql.gz
+./scripts/restore-db.sh prod backup-20260705T020001Z.sql.gz          # DESTRUCTIVE — requires typing DB name to confirm
+```
+
+### Verifying backup health
+
+```bash
+# Check the last-success timestamp
+docker exec db-backup cat /backups/.last-success
+
+# List recent backup files
+docker exec db-backup ls -lt /backups/backup-*.sql.gz | head -5
+
+# Check container health status
+docker ps --filter name=db-backup --format "{{.Names}}\t{{.Status}}"
+
+# View backup logs
+docker logs --tail 50 db-backup
 ```
 
 ## Logs
@@ -301,6 +337,9 @@ docker-compose.dev.yml          # Local dev (nginx/certbot/db-backup disabled)
 .env.example                    # Template (commit), copy to .env / .env.staging / .env.prod
 .env.prod.example
 .env.staging.example
+docker/db-backup/Dockerfile     # db-backup image: postgres:16-alpine + supercronic + bash + curl
+docker/db-backup/entrypoint.sh  # Generates crontab from BACKUP_SCHEDULE, execs supercronic
+scripts/run-backup.sh           # Backup job: pg_dump | gzip, .last-success, pruning, alerting
 nginx/nginx.conf
 nginx/conf.d/monopetsky.conf.template
 postgres/init/01-extensions.sql
@@ -308,7 +347,7 @@ scripts/configure-env.sh        # Generate .env.<env> with strong secrets
 scripts/configure-nginx.sh      # Render nginx.conf.template
 scripts/deploy.sh               # Pull + build + up + health check
 scripts/migrate.sh              # Manual migration re-run
-scripts/backup-db.sh            # On-demand pg_dump
+scripts/backup-db.sh            # On-demand pg_dump (writes manual-*.sql.gz)
 scripts/restore-db.sh           # Restore from backup (destructive)
 scripts/logs.sh                 # Tail compose logs
 ```

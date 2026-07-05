@@ -125,6 +125,9 @@ services:
       context: .
       dockerfile: docker/db-backup/Dockerfile
     restart: unless-stopped
+    # tini as PID 1 reaps zombie processes; supercronic runs with -no-reap
+    # (see docker/db-backup/entrypoint.sh) to avoid its PID-1 reaper crash-loop.
+    init: true
     environment:
       PGUSER: ${POSTGRES_USER}
       PGPASSWORD: ${POSTGRES_PASSWORD}
